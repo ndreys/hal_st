@@ -5920,6 +5920,60 @@ int32_t lsm6dsv16x_fsm_data_rate_get(const stmdev_ctx_t *ctx,
 /*
  * Original conversion routines taken from: https://github.com/numpy/numpy
  *
+ * Converts from half-precision (16-bit) float number to single precision (32-bit).
+ *
+ * uint32_t  static uint32_t ToFloatBits(uint16_t h);
+ * Released under BSD-3-Clause License
+ */
+static uint32_t ToFloatBits(uint16_t h)
+{
+  uint16_t h_exp = (h & 0x7c00u);
+  uint32_t f_sgn = ((uint32_t)h & 0x8000u) << 16;
+  switch (h_exp)
+  {
+    case 0x0000u:   // 0 or subnormal
+    {
+      uint16_t h_sig = (h & 0x03ffu);
+      // Signed zero
+      if (h_sig == 0)
+      {
+        return f_sgn;
+      }
+      // Subnormal
+      h_sig <<= 1;
+      while ((h_sig & 0x0400u) == 0)
+      {
+        h_sig <<= 1;
+        h_exp++;
+      }
+      uint32_t f_exp = ((uint32_t)(127 - 15 - h_exp)) << 23;
+      uint32_t f_sig = ((uint32_t)(h_sig & 0x03ffu)) << 13;
+      return f_sgn + f_exp + f_sig;
+    }
+    case 0x7c00u: // inf or NaN
+      // All-ones exponent and a copy of the significand
+      return f_sgn + 0x7f800000u + (((uint32_t)(h & 0x03ffu)) << 13);
+    default: // normalized
+      // Just need to adjust the exponent and shift
+      return f_sgn + (((uint32_t)(h & 0x7fffu) + 0x1c000u) << 13);
+  }
+}
+
+/**
+  * @brief  Convert from 16-bit to 32-bit float number
+  *
+  * @param  val      Batching in FIFO buffer of SFLP values.
+  * @retval          interface status (MANDATORY: return 0 -> no Error)
+  *
+  */
+uint32_t lsm6dsv16x_from_f16_to_f32(uint16_t val)
+{
+  return ToFloatBits(val);
+}
+
+/*
+ * Original conversion routines taken from: https://github.com/numpy/numpy
+ *
  * uint16_t npy_floatbits_to_halfbits(uint32_t f);
  * uint16_t npy_float_to_half(float_t f);
  *
@@ -6104,7 +6158,7 @@ int32_t lsm6dsv16x_sflp_game_gbias_set(const stmdev_ctx_t *ctx,
   uint8_t conf_saved[2];
   uint8_t reg_zero[2] = {0x0, 0x0};
   uint16_t gbias_hf[3];
-  float_t k = 0.005f;
+  float_t k;
   int16_t xl_data[3];
   int32_t data_tmp;
   uint8_t *data_ptr = (uint8_t *)&data_tmp;
@@ -6117,34 +6171,29 @@ int32_t lsm6dsv16x_sflp_game_gbias_set(const stmdev_ctx_t *ctx,
     return ret;
   }
 
-  /* Calculate k factor */
+  /* Calculate scaling to convert alpha blending into k */
   switch (sflp_odr)
   {
     default:
     case LSM6DSV16X_SFLP_15Hz:
-      k = 0.04f;
+      k = 8.0f;
       break;
     case LSM6DSV16X_SFLP_30Hz:
-      k = 0.02f;
+      k = 4.0f;
       break;
     case LSM6DSV16X_SFLP_60Hz:
-      k = 0.01f;
+      k = 2.0f;
       break;
     case LSM6DSV16X_SFLP_120Hz:
-      k = 0.005f;
+      k = 1.0;
       break;
     case LSM6DSV16X_SFLP_240Hz:
-      k = 0.0025f;
+      k = 0.5f;
       break;
     case LSM6DSV16X_SFLP_480Hz:
-      k = 0.00125f;
+      k = 0.25f;
       break;
   }
-
-  /* compute gbias as half precision float in order to be put in embedded advanced feature register */
-  gbias_hf[0] = npy_float_to_half(val->gbias_x * (3.14159265358979323846f / 180.0f) / k);
-  gbias_hf[1] = npy_float_to_half(val->gbias_y * (3.14159265358979323846f / 180.0f) / k);
-  gbias_hf[2] = npy_float_to_half(val->gbias_z * (3.14159265358979323846f / 180.0f) / k);
 
   /* Save sensor configuration and set high-performance mode (if the sensor is in power-down mode, turn it on) */
   ret += lsm6dsv16x_read_reg(ctx, LSM6DSV16X_CTRL1, conf_saved, 2);
@@ -6227,6 +6276,25 @@ int32_t lsm6dsv16x_sflp_game_gbias_set(const stmdev_ctx_t *ctx,
                                (uint8_t *)&emb_func_sts, 1);
   } while (emb_func_sts.emb_func_endop != 1U);
   ret += lsm6dsv16x_mem_bank_set(ctx, LSM6DSV16X_MAIN_MEM_BANK);
+
+  uint8_t xx, yy;
+  uint16_t k_u16;
+
+  ret += lsm6dsv16x_ln_pg_read(ctx, LSM6DSV16X_EMB_ADV_PG_0 + 0x9E, &xx, sizeof(xx));
+  ret += lsm6dsv16x_ln_pg_read(ctx, LSM6DSV16X_EMB_ADV_PG_0 + 0x9F, &yy, sizeof(yy));
+
+  k_u16 = yy;
+  k_u16 <<= 8;
+  k_u16 |= xx;
+
+  const union { float_t f; uint32_t i; } alpha_blend = { .i = lsm6dsv16x_from_f16_to_f32(k_u16) };
+
+  k *= alpha_blend.f;
+
+  /* compute gbias as half precision float in order to be put in embedded advanced feature register */
+  gbias_hf[0] = npy_float_to_half(val->gbias_x * (3.14159265358979323846f / 180.0f) / k);
+  gbias_hf[1] = npy_float_to_half(val->gbias_y * (3.14159265358979323846f / 180.0f) / k);
+  gbias_hf[2] = npy_float_to_half(val->gbias_z * (3.14159265358979323846f / 180.0f) / k);
 
   /* write gbias in embedded advanced features registers */
   ret += lsm6dsv16x_ln_pg_write(ctx, LSM6DSV16X_SFLP_GAME_GBIASX_L,
