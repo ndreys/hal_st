@@ -5259,6 +5259,8 @@ int32_t lsm6dsv16x_act_wkup_time_windows_set(const stmdev_ctx_t *ctx,
 int32_t lsm6dsv16x_act_wkup_time_windows_get(const stmdev_ctx_t *ctx,
                                              lsm6dsv16x_act_wkup_time_windows_t *val);
 
+uint16_t lsm6dsv16x_from_f32_to_f16(float_t val);
+
 /**
   * @}
   *

@@ -6135,6 +6135,11 @@ static uint16_t npy_float_to_half(float_t f)
   return npy_floatbits_to_halfbits(conv.fbits);
 }
 
+uint16_t lsm6dsv16x_from_f32_to_f16(float_t val)
+{
+  return npy_float_to_half(val);
+}
+
 /**
   * @brief  SFLP GBIAS value. The register value is expressed as half-precision
   *         floating-point format: SEEEEEFFFFFFFFFF (S: 1 sign bit; E: 5 exponent
